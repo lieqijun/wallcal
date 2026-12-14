@@ -13,10 +13,10 @@ use windows::Win32::Foundation::{
     BOOL, COLORREF, HANDLE, HWND, HINSTANCE, LPARAM, POINT, RECT, SIZE, TRUE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW,
     ClientToScreen, GetPixel, MonitorFromPoint, ReleaseDC, SelectObject, SetDIBitsToDevice, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
     BITMAPINFOHEADER, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO,
-    MONITOR_DEFAULTTOPRIMARY, SRCCOPY,
+    MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -96,26 +96,13 @@ pub fn dpi_scale() -> f32 {
     }
 }
 
-/// 每次启动清空日志，方便看这一次到底走了哪条路。
-pub fn reset_log() {
-    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".to_string());
-    let dir = std::path::PathBuf::from(base).join("wallcal");
-    let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(dir.join("layer.log"), "");
-}
-
-pub fn log(msg: &str) {
-    use std::io::Write;
-    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".to_string());
-    let dir = std::path::PathBuf::from(base).join("wallcal");
-    let _ = std::fs::create_dir_all(&dir);
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("layer.log"))
-    {
-        let _ = writeln!(f, "{}", msg);
-    }
+/// 程序数据目录：exe 所在目录。配置、数据都跟着程序走（便携式）。
+/// 拿不到 exe 路径（极少见）时退回当前目录。
+pub fn data_dir() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
 }
 
 // ---------------------------------------------------------------- WorkerW
@@ -213,21 +200,9 @@ pub fn raise_if_below_desktop() -> bool {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
-        log("raise: 桌面跑到我们上面了，重新提到最上层");
         return true;
     }
     false
-}
-
-/// 自测用：模拟一次 Win+D（显示桌面）
-pub fn send_win_d() {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYEVENTF_KEYUP, VK_LWIN};
-    unsafe {
-        keybd_event(VK_LWIN.0 as u8, 0, Default::default(), 0);
-        keybd_event(b'D', 0, Default::default(), 0);
-        keybd_event(b'D', 0, KEYEVENTF_KEYUP, 0);
-        keybd_event(VK_LWIN.0 as u8, 0, KEYEVENTF_KEYUP, 0);
-    }
 }
 
 /// 读屏幕上一个像素（RGB）。用来自检「到底有没有真的显示出来」。
@@ -320,7 +295,6 @@ fn ensure_editor() -> Option<HWND> {
         )
         .ok()?;
         EDITOR.store(h.0 as isize, Ordering::Relaxed);
-        log(&format!("editor: 建好编辑窗口 {:#x}", h.0 as isize));
         Some(h)
     }
 }
@@ -342,13 +316,6 @@ pub fn begin_edit() -> bool {
             SWP_SHOWWINDOW,
         );
         force_focus(ed);
-        let fg = GetForegroundWindow();
-        log(&format!(
-            "begin_edit: 编辑窗口={:#x} 前台={:#x} 抢到={}",
-            ed.0 as isize,
-            fg.0 as isize,
-            fg.0 == ed.0
-        ));
     }
     EDITING.store(true, Ordering::Relaxed);
     EMBEDDED.store(false, Ordering::Relaxed);
@@ -379,7 +346,6 @@ pub fn end_edit() {
         }
     }
     EMBEDDED.store(CHILD_MODE.load(Ordering::Relaxed), Ordering::Relaxed);
-    log("end_edit: 回到壁纸层");
 }
 
 pub fn create_layer(proc: WNDPROC) -> Option<HWND> {
@@ -427,13 +393,9 @@ pub fn create_layer(proc: WNDPROC) -> Option<HWND> {
                     HWND_SELF.store(h.0 as isize, Ordering::Relaxed);
                     EMBEDDED.store(true, Ordering::Relaxed);
                     CHILD_MODE.store(true, Ordering::Relaxed);
-                    log(&format!(
-                        "create: Progman 子窗口 self={:#x}（壁纸打底混合模式）",
-                        h.0 as isize
-                    ));
                     return Some(h);
                 }
-                _ => log("create: 子窗口创建失败，改用顶层分层窗口"),
+                _ => {}
             }
         }
 
@@ -454,7 +416,6 @@ pub fn create_layer(proc: WNDPROC) -> Option<HWND> {
         .ok()?;
 
         HWND_SELF.store(hwnd.0 as isize, Ordering::Relaxed);
-        log("create: 顶层分层窗口");
         Some(hwnd)
     }
 }
@@ -505,15 +466,6 @@ pub fn build_plans() -> usize {
             Err(_) => Vec::new(),
         };
         let area = work_area();
-
-        let mut dump = String::new();
-        for (h, vis, w, hh) in &workers {
-            dump.push_str(&format!("{:#x}(v={},{}x{}) ", h, vis, w, hh));
-        }
-        log(&format!(
-            "desktop: defview_host={:#x} need={}x{} workers=[{}]",
-            host, area.width, area.height, dump
-        ));
 
         // 1) 可见、铺满屏幕、又不含图标层的 WorkerW —— 真正的壁纸层
         for (h, vis, w, hh) in &workers {
@@ -581,11 +533,6 @@ pub fn build_plans() -> usize {
     }
 
     let n = plans.len();
-    let mut labels = String::new();
-    for (i, p) in plans.iter().enumerate() {
-        labels.push_str(&format!("{}={} ", i, p.2));
-    }
-    log(&format!("候选层 {} 个: {}", n, labels));
     if let Ok(mut v) = PLANS.lock() {
         *v = plans;
     }
@@ -641,7 +588,6 @@ pub fn reassert_layer() -> bool {
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
     }
-    log("reassert: 重新插回图标层下方");
     true
 }
 
@@ -803,8 +749,6 @@ pub fn open_popup(w_pts: f32, h_pts: f32) -> bool {
     POPUP_W.store(cw, Ordering::Relaxed);
     POPUP_H.store(ch, Ordering::Relaxed);
     sync_popup_target();
-    let (tx, ty, tw, th) = target();
-    log(&format!("settings: 窗口客户区 {}x{} @ ({},{})", tw, th, tx, ty));
     true
 }
 
@@ -844,7 +788,6 @@ pub fn close_popup() {
     POPUP_CLOSED.store(false, Ordering::Relaxed);
     let g = geometry();
     set_target(g.x, g.y, g.width, g.height);
-    log("settings: 窗口已关闭");
 }
 
 /// 用户点了标题栏的 × ：wndproc 记一笔，App 下一帧收尾
@@ -981,74 +924,6 @@ pub struct Presenter {
     pub h: i32,
 }
 
-/// 把整个屏幕抓成 BMP（调试用，自己看效果）
-pub fn screenshot_bmp(path: &str) -> bool {
-    unsafe {
-        let cx = GetSystemMetrics(SM_CXSCREEN);
-        let cy = GetSystemMetrics(SM_CYSCREEN);
-        if cx <= 0 || cy <= 0 {
-            return false;
-        }
-        let screen = GetDC(HWND::default());
-        let mem = CreateCompatibleDC(screen);
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: cx,
-                biHeight: -cy,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: 0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let Ok(bmp) = CreateDIBSection(mem, &bmi, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0)
-        else {
-            let _ = DeleteDC(mem);
-            let _ = ReleaseDC(HWND::default(), screen);
-            return false;
-        };
-        let old = SelectObject(mem, HGDIOBJ(bmp.0));
-        let ok = BitBlt(mem, 0, 0, cx, cy, screen, 0, 0, SRCCOPY).is_ok();
-        let n = (cx as usize) * (cy as usize) * 4;
-        let mut buf = Vec::new();
-        if ok && !bits.is_null() {
-            buf.resize(n, 0);
-            std::ptr::copy_nonoverlapping(bits as *const u8, buf.as_mut_ptr(), n);
-        }
-        let _ = SelectObject(mem, old);
-        let _ = DeleteObject(HGDIOBJ(bmp.0));
-        let _ = DeleteDC(mem);
-        let _ = ReleaseDC(HWND::default(), screen);
-        if !ok {
-            return false;
-        }
-        use std::io::Write;
-        let Ok(mut f) = std::fs::File::create(path) else {
-            return false;
-        };
-        let data = n as u32;
-        let mut head = Vec::with_capacity(54);
-        head.extend_from_slice(b"BM");
-        head.extend_from_slice(&(54u32 + data).to_le_bytes());
-        head.extend_from_slice(&0u32.to_le_bytes());
-        head.extend_from_slice(&54u32.to_le_bytes());
-        head.extend_from_slice(&40u32.to_le_bytes());
-        head.extend_from_slice(&cx.to_le_bytes());
-        head.extend_from_slice(&(-cy).to_le_bytes());
-        head.extend_from_slice(&1u16.to_le_bytes());
-        head.extend_from_slice(&32u16.to_le_bytes());
-        head.extend_from_slice(&0u32.to_le_bytes());
-        head.extend_from_slice(&data.to_le_bytes());
-        head.extend_from_slice(&[0u8; 16]);
-        let ok = f.write_all(&head).is_ok() && f.write_all(&buf).is_ok();
-        log(&format!("截图 {} {}x{} ok={}", path, cx, cy, ok));
-        ok
-    }
-}
-
 /// 当前工作集（MB），显示在设置面板底部，方便反馈占用
 pub fn memory_mb() -> f32 {
     use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
@@ -1073,7 +948,6 @@ pub fn trim_working_set() {
     unsafe {
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
-    log("工作集已回收一次");
 }
 
 /// 把文件只读映射进地址空间，而不是整块读进堆。
@@ -1180,11 +1054,7 @@ impl Presenter {
                 Some(&blend),
                 ULW_ALPHA,
             );
-            if let Err(e) = r {
-                log(&format!("UpdateLayeredWindow 失败：{:?}", e));
-                return false;
-            }
-            true
+            r.is_ok()
         }
     }
 }
@@ -1217,7 +1087,6 @@ pub fn present_direct(hwnd: HWND, canvas: &mut Canvas, bg: [[u8; 3]; 2]) -> bool
     unsafe {
         let wdc = GetDC(hwnd);
         if wdc.0.is_null() {
-            log("direct: GetDC 拿到空 DC，这一帧跳过");
             return false;
         }
         let lines = SetDIBitsToDevice(
@@ -1235,11 +1104,7 @@ pub fn present_direct(hwnd: HWND, canvas: &mut Canvas, bg: [[u8; 3]; 2]) -> bool
             DIB_RGB_COLORS,
         );
         let _ = ReleaseDC(hwnd, wdc);
-        if lines <= 0 {
-            log("direct: SetDIBitsToDevice 失败，这一帧跳过");
-            return false;
-        }
-        true
+        lines > 0
     }
 }
 
@@ -1256,7 +1121,6 @@ impl Drop for Presenter {
 /// 子窗口不支持逐像素 alpha 时调用：以后就当普通顶层窗口用。
 pub fn fallback_topmost() {
     EMBEDDED.store(false, Ordering::Relaxed);
-    log("退回顶层窗口模式");
     let Some(hwnd) = hwnd() else { return };
     let g = geometry();
     unsafe {

@@ -203,7 +203,6 @@ pub struct WallcalApp {
     status: String,
     sync_rx: Option<std::sync::mpsc::Receiver<Result<Vec<HolidayDay>, String>>>,
     last_sync_try: Option<Instant>,
-    logged_layout: bool,
     /// 设置面板：打开时编辑的是这份草稿，保存才写回
     settings_draft: Option<Settings>,
     /// 设置面板里「显示」勾的草稿。不能直接用 store 里那份 ——
@@ -230,9 +229,6 @@ pub struct WallcalApp {
     time_focus: Option<Focus>,
     /// 窗口建不出来时退回「画在日历里」那种
     settings_inline: bool,
-    last_settings_rect: Option<Rect>,
-    /// 自检用：启动时直接打开某个面板（WALLCAL_OPEN=settings / day）
-    debug_open: Option<String>,
     /// 由 main 每帧写入的窗口逻辑尺寸；布局以此为准，不依赖 egui 的 screen_rect。
     pub screen: egui::Vec2,
 }
@@ -258,7 +254,6 @@ impl WallcalApp {
             status: String::new(),
             sync_rx: None,
             last_sync_try: None,
-            logged_layout: false,
             settings_draft: None,
             cal_vis: std::collections::HashMap::new(),
             cal_order: Vec::new(),
@@ -272,25 +267,10 @@ impl WallcalApp {
             day_ticks: 0,
             time_focus: None,
             settings_inline: false,
-            last_settings_rect: None,
-            debug_open: std::env::var("WALLCAL_OPEN").ok(),
             screen: egui::Vec2::new(1024.0, 1104.0),
         };
-        win::log(&format!(
-            "store: events={} calendars={} visible={:?}",
-            app.store.events.len(),
-            app.store.calendars.len(),
-            app.store.visible_ids()
-        ));
         app.apply_theme(ctx);
         app.apply_autostart();
-        // 自测钩子：不点界面直接发一条 ntfy，结果写日志。
-        // 用来验 mTLS / 手写 HTTP 这条路（配一个本地 http 服务就能全链路跑通）。
-        if std::env::var("WALLCAL_NTFYTEST").is_ok() {
-            let s = app.store.settings.clone();
-            let r = crate::notify::ntfy(&s, "wallcal", "worker self test");
-            win::log(&format!("ntfy 自测：{:?}", r));
-        }
         app
     }
 
@@ -373,10 +353,6 @@ impl WallcalApp {
     }
 
     fn shift_month(&mut self, delta: i32) {
-        let t = input::last_press_ms();
-        if t != 0 {
-            win::log(&format!("shift_month: 点击后 {}ms 生效", input::now_ms().saturating_sub(t)));
-        }
         let mut y = self.view_year;
         let mut m = self.view_month as i32 + delta;
         while m < 1 {
@@ -434,7 +410,6 @@ impl WallcalApp {
     }
 
     fn open_day(&mut self, date: NaiveDate) {
-        win::log(&format!("open_day: {}", date));
         self.day_ticks = 0;
         let mut rows: Vec<Row> = self
             .store
@@ -586,16 +561,6 @@ impl WallcalApp {
                     }
                 }
                 self.store.save_if_dirty();
-                // 出错原因也写进日志：状态栏只能显示一小段，排查 CalDAV 时全靠这个
-                for e in &errs {
-                    win::log(&format!("远端同步失败：{}", e));
-                }
-                win::log(&format!(
-                    "远端同步：成功 {} 个 · 拉回 {} 条 · 失败 {} 个",
-                    ok,
-                    total,
-                    errs.len()
-                ));
                 self.status = if errs.is_empty() {
                     format!("已同步 {} 个日历 · {} 条", ok, total)
                 } else {
@@ -730,7 +695,6 @@ impl WallcalApp {
         }
 
         if self.settings_window && win::take_popup_closed() {
-            win::log("settings: 收到「用户关窗」标记");
             // 用户点了标题栏的 ×
             self.settings_draft = None;
             self.settings_window = false;
@@ -745,17 +709,6 @@ impl WallcalApp {
         self.poll_sync();
         self.poll_remote_sync();
 
-        if let Some(what) = self.debug_open.take() {
-            match what.as_str() {
-                "settings" => self.open_settings(),
-                "day" => self.open_day(self.today),
-                "newcal" => {
-                    self.open_settings();
-                    self.new_cal = Some(NewCal::default());
-                }
-                _ => {}
-            }
-        }
         let cooled = match self.last_sync_try {
             Some(t) => t.elapsed() > Duration::from_secs(1800),
             None => true,
@@ -786,7 +739,6 @@ impl WallcalApp {
             // 编辑窗口被 Win+D / 别的程序藏起来时：day 还在 → 双击全被当成
             // 「有对话框开着」丢掉，而面板又看不见 —— 用户看到的就是「卡住」。
             if self.editing && !win::editor_visible() {
-                win::log("编辑窗口丢了（被藏起来），重新显示");
                 win::begin_edit();
                 input::request();
             }
@@ -941,19 +893,6 @@ impl WallcalApp {
         let cw = grid.width() / 7.0;
         let ch = grid.height() / rows as f32;
 
-        if !self.logged_layout {
-            self.logged_layout = true;
-            win::log(&format!(
-                "layout: full={:?} grid={:?} rows={} cw={:.1} ch={:.1} ppp={:.2}",
-                full,
-                grid,
-                rows,
-                cw,
-                ch,
-                ctx.pixels_per_point()
-            ));
-        }
-
         let names = ["一", "二", "三", "四", "五", "六", "日"];
         for (c, name) in names.iter().enumerate() {
             draw_text(
@@ -987,17 +926,6 @@ impl WallcalApp {
         if let Some((px, py)) = input::take_double_click() {
             let ppp = ctx.pixels_per_point();
             let p = pos2(px / ppp, py / ppp);
-            win::log(&format!(
-                "dblclick: px=({},{}) ppp={} pt=({:.1},{:.1}) grid={:?} in={} modal={}",
-                px,
-                py,
-                ppp,
-                p.x,
-                p.y,
-                grid,
-                grid.contains(p),
-                self.modal()
-            ));
             if !self.modal() && grid.contains(p) {
                 let c = ((p.x - grid.left()) / cw).floor() as i64;
                 let r = ((p.y - grid.top()) / ch).floor() as i64;
@@ -1328,10 +1256,6 @@ impl WallcalApp {
                                     }
                                 }
                                 if ui.button("×").clicked() {
-                                    win::log(&format!(
-                                        "day_view: 点 × 第 {} 行 id={:?} 标题={}",
-                                        i, row.id, row.title
-                                    ));
                                     row_del = true;
                                 }
                             });
@@ -1410,10 +1334,8 @@ impl WallcalApp {
                 if let Some(id) = id {
                     if kind == 0 {
                         self.store.exclude_occurrence(id, &date_s);
-                        win::log(&format!("day_view: 只删本次 id={} date={}", id, date_s));
                     } else {
                         self.store.truncate_series(id, &date_s);
-                        win::log(&format!("day_view: 删未来所有 id={} date={}", id, date_s));
                     }
                     self.store.save_if_dirty();
                 }
@@ -1442,7 +1364,6 @@ impl WallcalApp {
                     // 立刻落库：保存只遍历还在列表里的行，删掉的必须当场删
                     self.store.remove_or_tombstone(id);
                     self.store.save_if_dirty();
-                    win::log(&format!("day_view: 已删除事件 id={}", id));
                 }
             }
         }
@@ -1703,7 +1624,6 @@ impl WallcalApp {
                         c.color = nc.color;
                     }
                     self.store.touch();
-                    win::log(&format!("calendar: 已修改 id={}", id));
                 }
                 None => {
                     let new_id = self.store.add_calendar(
@@ -1749,7 +1669,6 @@ impl WallcalApp {
             self.enter_edit();
         }
         input::request();
-        win::log("open_settings: 已打开设置");
     }
 
     /// 打开设置时把「显示」勾和日历顺序都拷一份当草稿
@@ -1850,14 +1769,6 @@ impl WallcalApp {
         } else {
             self.dialog_rect(ctx, Vec2::new(SETTINGS_W, SETTINGS_H))
         };
-        if self.last_settings_rect != Some(rect) {
-            self.last_settings_rect = Some(rect);
-            win::log(&format!(
-                "settings layout: screen={:?} rect={:?}",
-                ctx.screen_rect(),
-                rect
-            ));
-        }
         if windowed {
             // 独立窗口：整块铺满客户区，别留透明角
             root.painter()
@@ -2111,10 +2022,6 @@ impl WallcalApp {
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             do_cancel = true;
-        }
-
-        if do_save || do_cancel {
-            win::log(&format!("settings: 收尾 do_save={} do_cancel={}", do_save, do_cancel));
         }
 
         if self.store.auto_holiday_sync != auto_holiday {

@@ -143,14 +143,11 @@ pub fn fire(s: &Settings, title: &str, body: &str) -> String {
         used.push("系统通知");
     }
     if s.ntfy_enabled {
-        // ntfy 是网络请求（超时 12 秒），放主线程里等会把整个界面冻住 —— 丢给后台线程，
-        // 失败只记日志，不打扰用户。
+        // ntfy 是网络请求（超时 12 秒），放主线程里等会把整个界面冻住 —— 丢给后台线程。
         let s = s.clone();
         let (t, b) = (title.to_string(), body.to_string());
         std::thread::spawn(move || {
-            if let Err(e) = ntfy(&s, &t, &b) {
-                crate::win::log(&format!("ntfy 失败：{}", e));
-            }
+            let _ = ntfy(&s, &t, &b);
         });
         used.push("ntfy");
     }

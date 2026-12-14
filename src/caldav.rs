@@ -120,10 +120,6 @@ fn collection(cal: &Calendar, cert: &str) -> Result<String, String> {
         if let Some(href) = calendar_hrefs(&body).into_iter().next() {
             let abs = absolute(&dir, &href);
             remember(&key, &abs);
-            crate::win::log(&format!(
-                "caldav: {} 填的 {} 不是日历集合，改用 {}",
-                cal.name, key, abs
-            ));
             return Ok(abs);
         }
     }

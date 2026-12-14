@@ -286,8 +286,7 @@ pub struct Store {
 }
 
 fn data_dir() -> PathBuf {
-    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(base).join("wallcal")
+    crate::win::data_dir()
 }
 
 impl Store {
@@ -299,15 +298,10 @@ impl Store {
         let file = match std::fs::read_to_string(&path) {
             Ok(s) => match serde_json::from_str::<File>(&s) {
                 Ok(f) => f,
-                Err(e) => {
+                Err(_) => {
                     let stamp = Local::now().format("%Y%m%d-%H%M%S");
                     let bak = dir.join(format!("events.corrupt-{}.json", stamp));
                     let _ = std::fs::rename(&path, &bak);
-                    crate::win::log(&format!(
-                        "events.json 解析失败（{}），已备份到 {}",
-                        e,
-                        bak.display()
-                    ));
                     File::default()
                 }
             },

@@ -29,12 +29,10 @@ static MY: AtomicI32 = AtomicI32::new(0);
 static WHEEL: AtomicI32 = AtomicI32::new(0);
 static LAST_MS: AtomicU64 = AtomicU64::new(0);
 static DOUBLE: AtomicIsize = AtomicIsize::new(0);
-/// 最近一次鼠标按下的时刻：用来量「点了之后多久生效」
-static LAST_PRESS: AtomicU64 = AtomicU64::new(0);
 
 /// 自定义消息：被「显示桌面」藏掉后，延后一拍把自己显示回来
 const WM_RESHOW: u32 = WM_APP + 1;
-/// 上一次轮询时窗口是不是可见的（只在状态翻转时写日志，避免刷屏）
+/// 上一次轮询时窗口是不是可见的（只在状态翻转时动作，避免刷屏）
 static WAS_HIDDEN: AtomicBool = AtomicBool::new(false);
 /// 可见性轮询计数，用来把「桌面压在上面」的检查降频
 static VIS_TICK: AtomicU32 = AtomicU32::new(0);
@@ -188,16 +186,10 @@ fn poll_visibility(hwnd: HWND) {
     if bad != WAS_HIDDEN.load(Ordering::Relaxed) {
         WAS_HIDDEN.store(bad, Ordering::Relaxed);
         if bad {
-            crate::win::log(&format!(
-                "visibility: 被藏起来了(visible={} iconic={})，强制显示回来",
-                vis, min
-            ));
             unsafe {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
             NEED.store(true, Ordering::Relaxed);
-        } else {
-            crate::win::log("visibility: 已恢复显示");
         }
     }
     // Win+D 是把桌面提到我们上面，不是隐藏我们 —— 单独处理。
@@ -239,7 +231,6 @@ pub fn poll_mouse() {
         crate::win::is_desktop_under(screen)
     };
     if (press_now || quick) && !allowed {
-        log_ignored(screen);
         BTN.store(false, Ordering::Relaxed);
         return;
     }
@@ -260,45 +251,11 @@ pub fn poll_mouse() {
     NEED.store(true, Ordering::Relaxed);
 }
 
-/// 点击被忽略时记一行（1 秒最多一次）：当时最顶层的窗口是谁、
-/// 我们自己的矩形认不认。点了没反应这类问题只能靠日志定位。
-fn log_ignored(p: POINT) {
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    let now = now_ms();
-    if now.saturating_sub(LAST.load(Ordering::Relaxed)) < 1000 {
-        return;
-    }
-    LAST.store(now, Ordering::Relaxed);
-    crate::win::log(&format!(
-        "click ignored: at=({},{}) top={} editing={} inside={}",
-        p.x,
-        p.y,
-        crate::win::class_at(p.x, p.y),
-        crate::win::editing(),
-        crate::win::inside_target(p.x, p.y)
-    ));
-}
-
-/// 测试用：在客户区坐标处合成一次双击（走和真实点击同一条路）
-pub fn inject_double(px: i32, py: i32) {
-    press(px, py);
-    release(px, py);
-    press(px, py);
-    release(px, py);
-    NEED.store(true, Ordering::Relaxed);
-}
-
-/// 最近一次按下的时刻（毫秒），诊断「点了之后多久才生效」用
-pub fn last_press_ms() -> u64 {
-    LAST_PRESS.load(Ordering::Relaxed)
-}
-
 fn press(x: i32, y: i32) {
     if let Ok(mut q) = CLICKS.lock() {
         q.push((x as f32, y as f32, true));
     }
     let now = now_ms();
-    LAST_PRESS.store(now, Ordering::Relaxed);
     if let Ok(mut last) = LAST_CLICK.lock() {
         let close = (x - last.1).abs() <= 8 && (y - last.2).abs() <= 8;
         let gap = now.saturating_sub(last.0);
@@ -453,10 +410,6 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             if crate::win::editing() || crate::win::popup_open() {
                 WHEEL.fetch_add(raw, Ordering::Relaxed);
                 NEED.store(true, Ordering::Relaxed);
-            } else if raw != 0 {
-                // 没有对话框还收到滚轮：说明焦点跑到了壁纸层那个窗口上，
-                // 记一行方便下次排查（正常情况下这条不会出现）
-                crate::win::log(&format!("wheel: 丢弃 raw={}", raw));
             }
         }
         WM_CHAR => {
