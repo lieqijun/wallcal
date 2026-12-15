@@ -159,6 +159,35 @@ pub fn window_pos() -> (i32, i32) {
     (g.x, g.y)
 }
 
+/// 一次 GetDC 读完一组屏幕点的 RGB，避免每点都 GetDC/ReleaseDC。
+/// 读回的像素是否等于我们的画布，是判断「日历真的显示出来了」的唯一可靠信号：
+/// 图标层正常浮在日历上时，空白处读到的仍是日历像素；日历被盖住时才是壁纸像素。
+pub fn screen_pixels(pts: &[(i32, i32)]) -> Vec<Option<[u8; 3]>> {
+    unsafe {
+        let dc = GetDC(HWND::default());
+        if dc.0.is_null() {
+            return vec![None; pts.len()];
+        }
+        let out: Vec<Option<[u8; 3]>> = pts
+            .iter()
+            .map(|&(x, y)| {
+                let c = GetPixel(dc, x, y);
+                if c.0 == u32::MAX {
+                    None
+                } else {
+                    Some([
+                        (c.0 & 0xff) as u8,
+                        ((c.0 >> 8) & 0xff) as u8,
+                        ((c.0 >> 16) & 0xff) as u8,
+                    ])
+                }
+            })
+            .collect();
+        let _ = ReleaseDC(HWND::default(), dc);
+        out
+    }
+}
+
 /// 屏幕这个点上最顶层的窗口类名 —— 用来判断我们的窗口是被盖住了还是压根没画出来。
 pub fn class_at(x: i32, y: i32) -> String {
     unsafe {
@@ -203,25 +232,6 @@ pub fn raise_if_below_desktop() -> bool {
         return true;
     }
     false
-}
-
-/// 读屏幕上一个像素（RGB）。用来自检「到底有没有真的显示出来」。
-pub fn screen_pixel(x: i32, y: i32) -> Option<[u8; 3]> {    unsafe {
-        let dc = GetDC(HWND::default());
-        if dc.0.is_null() {
-            return None;
-        }
-        let c = GetPixel(dc, x, y);
-        let _ = ReleaseDC(HWND::default(), dc);
-        if c.0 == u32::MAX {
-            return None;
-        }
-        Some([
-            (c.0 & 0xff) as u8,
-            ((c.0 >> 8) & 0xff) as u8,
-            ((c.0 >> 16) & 0xff) as u8,
-        ])
-    }
 }
 
 // ---------------------------------------------------------------- 建窗

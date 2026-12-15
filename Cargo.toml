@@ -1,6 +1,6 @@
 [package]
 name = "wallcal"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 description = "Windows 桌面挂历 — 直接画在壁纸上的整月日历"
 license = "MIT"

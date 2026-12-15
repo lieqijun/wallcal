@@ -467,6 +467,8 @@ impl WallcalApp {
                     .set_holidays(days, Local::now().format("%Y-%m-%d %H:%M").to_string());
                 self.store.save_if_dirty();
                 self.status = format!("节假日已同步 {} 天", n);
+                // 节假日数据变了，格子里的标注要跟着换
+                input::request();
             }
             Ok(Err(e)) => {
                 self.status = format!("节假日同步失败：{}", shorten(&e));
@@ -544,15 +546,18 @@ impl WallcalApp {
                 let mut ok = 0usize;
                 let mut total = 0usize;
                 let mut errs: Vec<String> = Vec::new();
+                let mut changed = false;
                 for o in list {
                     for (id, uid, etag) in &o.uploaded {
                         self.store.mark_synced(*id, uid.clone(), etag.clone());
                     }
                     if !o.deleted.is_empty() {
                         self.store.purge_deleted(o.cal_id, &o.deleted);
+                        changed = true;
                     }
                     if !o.incoming.is_empty() {
                         total += o.incoming.len();
+                        changed = true;
                         self.store.apply_remote(o.cal_id, o.incoming);
                     }
                     match o.error {
@@ -566,6 +571,9 @@ impl WallcalApp {
                 } else {
                     format!("同步出错 · {}", errs.join("；"))
                 };
+                if changed {
+                    input::request();
+                }
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
                 self.remote_rx = Some(rx);
@@ -660,8 +668,10 @@ impl WallcalApp {
 
     // ------------------------------------------------------------ 每帧
 
-    pub fn update(&mut self, ctx: &egui::Context) {
-        // 托盘建不出来（explorer 还没起、被别的程序占了）时不要每帧都试，
+    /// 轻量逻辑节拍：由主循环每秒触发一次，不跑 egui、不光栅化、不贴屏。
+    /// 只有画面内容真的变了，才通过 input::request() 安排一帧重绘。
+    pub fn tick(&mut self, ctx: &egui::Context) {
+        // 托盘建不出来（explorer 还没起、被别的程序占了）时不要每秒都试，
         // 每帧重建一遍菜单和图标很吃 CPU，隔 30 秒再试就行。
         if self.tray.is_none()
             && self
@@ -682,6 +692,8 @@ impl WallcalApp {
                     if self.hidden {
                         win::show();
                         self.hidden = false;
+                        // 重新露出来时画布可能已不新鲜，补一帧
+                        input::request();
                     } else {
                         win::hide();
                         self.hidden = true;
@@ -721,20 +733,27 @@ impl WallcalApp {
         }
         self.check_reminders();
 
-        if self.last_theme.elapsed() > Duration::from_secs(3) {
+        // 主题改为事件驱动：系统发 WM_SETTINGCHANGE(ImmersiveColorSet) 才来读注册表，
+        // 平时不再每 3 秒轮询。last_theme 保留仅用于防抖（极短时间内重复事件）。
+        if input::take_theme() && self.last_theme.elapsed() > Duration::from_millis(200) {
             self.last_theme = Instant::now();
             let d = read_theme_dark();
             if d != self.dark {
                 self.dark = d;
                 self.apply_theme(ctx);
+                // 配色整套换了，必须重画一遍
+                input::request();
             }
         }
 
-        // 万一被显示桌面之类藏起来了，拉回来
-        if self.last_guard.elapsed() > Duration::from_millis(900) {
+        // 万一被显示桌面之类藏起来了，拉回来。降到 5 秒：显隐还有
+        // WM_SHOWWINDOW / WM_WINDOWPOSCHANGING / WM_RESHOW 这些即时消息兜着，
+        // 这里只是最后一道兜底，不需要 900ms 那么勤。
+        if self.last_guard.elapsed() > Duration::from_secs(5) {
             self.last_guard = Instant::now();
             if !self.hidden && !self.editing && !win::is_visible() {
                 win::show();
+                input::request();
             }
             // 编辑窗口被 Win+D / 别的程序藏起来时：day 还在 → 双击全被当成
             // 「有对话框开着」丢掉，而面板又看不见 —— 用户看到的就是「卡住」。
@@ -744,17 +763,24 @@ impl WallcalApp {
             }
         }
 
+        // 跨天：一次 Local::now() 只是取时钟，很便宜，每次节拍都比，
+        // 不再等 20 秒 —— 午夜换日最多晚 1 秒，且不引入一次性定时器的休眠/改时间问题。
+        let now = Local::now().date_naive();
+        if now != self.today {
+            self.today = now;
+            self.view_year = now.year();
+            self.view_month = now.month();
+            input::request();
+        }
+        // 存盘节流保留：它要写磁盘，20 秒一次就够。
         if self.last_tick.elapsed() > Duration::from_secs(20) {
             self.last_tick = Instant::now();
-            let now = Local::now().date_naive();
-            if now != self.today {
-                self.today = now;
-                self.view_year = now.year();
-                self.view_month = now.month();
-            }
             self.store.save_if_dirty();
         }
+    }
 
+    /// 只负责把当前状态画出来。由主循环在 NEED 时调用。
+    pub fn update(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(Color32::TRANSPARENT))
             .show(ctx, |ui| {

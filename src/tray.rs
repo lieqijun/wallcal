@@ -4,7 +4,7 @@
 //! 都挪进设置窗口了，托盘菜单里翻功能反而慢。
 
 use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 pub enum Action {
     Toggle,
@@ -35,6 +35,9 @@ impl Tray {
         let icon = Icon::from_rgba(icon_rgba(32), 32, 32).ok()?;
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
+            // 左键只用于切换显示/隐藏，不要弹出菜单（菜单只留给右键）。
+            // tray-icon 默认 menu_on_left_click=true，会把左键当成一次菜单呼出。
+            .with_menu_on_left_click(false)
             .with_tooltip("wallcal · 桌面挂历")
             .with_icon(icon)
             .build()
@@ -48,7 +51,28 @@ impl Tray {
         })
     }
 
+    /// 窥视托盘是否有事件待处理（不消费）。16ms 输入轮询据此立刻安排一次
+    /// 轻量 tick，避免左键点击要等下一秒的定时器节拍才响应。
+    pub fn has_pending() -> bool {
+        !TrayIconEvent::receiver().is_empty() || !MenuEvent::receiver().is_empty()
+    }
+
     pub fn poll(&self) -> Option<Action> {
+        // 托盘图标左键：单击和双击都切换显示/隐藏。
+        // Windows 双击的事件序列是 Down、Up、DoubleClick、Up —— 只认 Left+Down
+        // 就让两种手势各切换一次（DoubleClick 和 Up 都忽略），不需要防抖。
+        let icon_rx = TrayIconEvent::receiver();
+        while let Ok(ev) = icon_rx.try_recv() {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Down,
+                ..
+            } = ev
+            {
+                return Some(Action::Toggle);
+            }
+        }
+
         let rx = MenuEvent::receiver();
         while let Ok(ev) = rx.try_recv() {
             if ev.id == *self.quit.id() {

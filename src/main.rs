@@ -24,10 +24,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use render::{Canvas, Texture, Vert};
 
-/// 空闲时的帧间隔（毫秒）。提醒检查内部还有 25 秒节流，跨天换日、同步到期
-/// 都以分钟为单位，4 秒的粒度完全够，能省下大部分空闲重绘。
-const IDLE_FRAME_MS: u32 = 4000;
-/// 对话框开着时的帧间隔：要跟得上光标闪烁和输入回显
+/// 空闲时的「逻辑节拍」间隔（毫秒）。只跑托盘/同步/提醒/主题/可见性这类
+/// 轻量检查，不跑 egui 排版和软件光栅化；画面没变化就不请求重绘。
+const IDLE_TICK_MS: u32 = 1000;
+/// 对话框开着时的重绘间隔：要跟得上光标闪烁和输入回显
 const BUSY_FRAME_MS: u32 = 250;
 
 fn main() {
@@ -82,10 +82,10 @@ fn main() {
 
     unsafe {
         SetTimer(hwnd, 1, 16, None);
-        // 2 号定时器只驱动「后台节拍」（提醒、同步到期、跨天换日、状态刷新），
-        // 不必每秒全量重绘一遍。空闲 4 秒一帧足够，重绘本身要走完
-        // 排版 → 三角化 → 软件光栅化 → 混壁纸 → BitBlt 整条链路。
-        SetTimer(hwnd, 2, IDLE_FRAME_MS, None);
+        // 2 号定时器只驱动轻量逻辑节拍（托盘、同步结果、提醒、主题、可见性兜底、
+        // 跨天存盘）。它不再直接请求重绘：画面真变了才由 app 自己 request。
+        // 重绘整条链路（排版 → 三角化 → 软件光栅化 → 贴屏）只在该画时才跑。
+        SetTimer(hwnd, 2, IDLE_TICK_MS, None);
     }
 
     let mut msg = MSG::default();
@@ -99,6 +99,9 @@ fn main() {
             DispatchMessageW(&msg);
         }
 
+        if input::take_tick() {
+            shell.tick();
+        }
         if input::take_relayout() {
             shell.relayout();
         }
@@ -161,14 +164,20 @@ impl Shell {
     /// 壁纸层模式下每 1.5 秒确认一次「日历还在桌面上吗」。
     /// 桌面刷新 / 换壁纸 / Explorer 重建图标层都会让新浮现的 WorkerW 盖住我们，
     /// 表现就是「界面突然没了」。发现被盖住就重新插回图标层下方再重画。
+    ///
+    /// 判断必须用屏幕像素：图标层正常浮在日历上方时，采样点读到的是日历像素；
+    /// 只有当屏幕像素≠画布像素，才说明日历真被盖住。单看窗口类名区分不了这两种状态
+    /// （刷新前后采样点都可能落在 WorkerW/SysListView32 上），所以这里回到像素比对，
+    /// 但把三个点的 GetDC 合并成一次，降低开销。
     fn check_layer(&mut self) {
-        if win::editing() || win::popup_open() || !win::is_embedded() {
+        // 用户主动隐藏时，「桌面上没有日历」是预期状态，不能当成被盖住
+        // 而 reassert_layer 把它重新显示出来（否则托盘的隐藏会过一两秒自动复活）。
+        if win::user_hidden() || win::editing() || win::popup_open() || !win::is_embedded() {
             return;
         }
         let (px, py) = win::window_pos();
         let (cw, ch) = (self.canvas.w, self.canvas.h);
-        let mut checked = 0;
-        let mut bad = 0;
+        let mut samples: Vec<(i32, i32, u8, u8, u8)> = Vec::new();
         for (fx, fy) in [(0.25f32, 0.30f32), (0.5, 0.55), (0.75, 0.75)] {
             let cx = (cw as f32 * fx) as usize;
             let cy = (ch as f32 * fy) as usize;
@@ -188,22 +197,44 @@ impl Shell {
                     top.as_str(),
                     "SysListView32" | "SHELLDLL_DefView" | "Progman" | "WorkerW"
                 );
-            if !desktop {
-                continue;
+            if desktop {
+                samples.push((sx, sy, r, g, b));
             }
-            checked += 1;
+        }
+        if samples.is_empty() {
+            return;
+        }
+        let pts: Vec<(i32, i32)> = samples.iter().map(|(x, y, _, _, _)| (*x, *y)).collect();
+        let screen = win::screen_pixels(&pts);
+        let mut checked = 0;
+        let mut bad = 0;
+        for (n, (_, _, r, g, b)) in samples.iter().enumerate() {
             let same = matches!(
-                win::screen_pixel(sx, sy),
-                Some([a, c, d]) if (a as i32 - r as i32).abs() <= 3
-                    && (c as i32 - g as i32).abs() <= 3
-                    && (d as i32 - b as i32).abs() <= 3
+                screen.get(n).and_then(|v| *v),
+                Some([a, c, d]) if (a as i32 - *r as i32).abs() <= 3
+                    && (c as i32 - *g as i32).abs() <= 3
+                    && (d as i32 - *b as i32).abs() <= 3
             );
+            checked += 1;
             if !same {
                 bad += 1;
             }
         }
         if checked > 0 && bad == checked && win::reassert_layer() {
             input::request();
+        }
+    }
+
+    /// 轻量逻辑节拍：不跑 egui、不光栅化、不贴屏。
+    /// 只有状态真的变了，app 才会 request() 一帧重绘。
+    fn tick(&mut self) {
+        let ctx = self.ctx.clone();
+        self.app.tick(&ctx);
+        // 定期确认自己还在桌面上（桌面刷新会把我们盖掉）。
+        // 放在节拍里而不是每帧：校验要读屏幕像素，没必要跟着重绘走。
+        if self.last_layer_check.elapsed().as_millis() >= 1500 {
+            self.last_layer_check = std::time::Instant::now();
+            self.check_layer();
         }
     }
 
@@ -292,20 +323,15 @@ impl Shell {
             self.present();
         }
 
-        // 定期确认自己还在桌面上（桌面刷新会把我们盖掉）
-        if self.last_layer_check.elapsed().as_millis() >= 1500 {
-            self.last_layer_check = std::time::Instant::now();
-            self.check_layer();
-        }
-
         let fast = self.app.busy();
         if fast != self.fast {
             self.fast = fast;
+            input::set_fast(fast);
             unsafe {
                 SetTimer(
                     self.hwnd,
                     2,
-                    if fast { BUSY_FRAME_MS } else { IDLE_FRAME_MS },
+                    if fast { BUSY_FRAME_MS } else { IDLE_TICK_MS },
                     None,
                 );
             }

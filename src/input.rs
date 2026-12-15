@@ -18,7 +18,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+/// 需要重绘（egui 排版 + 软件光栅 + 贴屏）。只有画面真变了才置位。
 static NEED: AtomicBool = AtomicBool::new(true);
+/// 需要跑一次轻量逻辑检查（托盘、同步结果、提醒、主题、可见性、跨天）。
+/// 与 NEED 分开：tick 不碰画布，空闲时每秒一次也不会烧 CPU。
+static TICK: AtomicBool = AtomicBool::new(true);
+/// 对话框开着时为 true，定时器节拍同时请求重绘（光标闪烁/输入回显）。
+static FAST: AtomicBool = AtomicBool::new(false);
+/// 系统主题（深/浅色）变了，取一次去读注册表并换配色。
+/// 事件驱动，取代原来每 3 秒轮询注册表。
+static THEME: AtomicBool = AtomicBool::new(false);
 static MOVED: AtomicBool = AtomicBool::new(false);
 static WANT_MOVE: AtomicBool = AtomicBool::new(false);
 static RELAYOUT: AtomicBool = AtomicBool::new(false);
@@ -143,9 +152,24 @@ pub fn request() {
     NEED.store(true, Ordering::Relaxed);
 }
 
-/// 有输入或定时器到点就返回 true，主循环据此跑一帧。
+/// 有输入或状态变化就返回 true，主循环据此跑一帧完整重绘。
 pub fn take_need() -> bool {
     NEED.swap(false, Ordering::Relaxed)
+}
+
+/// 逻辑节拍到点就返回 true，主循环据此跑一次轻量检查。
+pub fn take_tick() -> bool {
+    TICK.swap(false, Ordering::Relaxed)
+}
+
+/// 主题变了就返回 true。
+pub fn take_theme() -> bool {
+    THEME.swap(false, Ordering::Relaxed)
+}
+
+/// 对话框开关：开着时定时器 2 的每一拍都要重绘，否则光标不会闪。
+pub fn set_fast(on: bool) {
+    FAST.store(on, Ordering::Relaxed);
 }
 
 /// 编辑对话框开着的时候才需要在鼠标移动时重绘。
@@ -443,13 +467,38 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             if wp.0 == 1 {
                 poll_mouse();
                 poll_visibility(hwnd);
+                // 托盘左键/菜单事件一到就立刻安排一次轻量 tick，
+                // 不必等下一秒的节拍（点击手感）。
+                if crate::tray::Tray::has_pending() {
+                    TICK.store(true, Ordering::Relaxed);
+                }
             } else {
-                NEED.store(true, Ordering::Relaxed);
+                // 2 号定时器：先跑轻量逻辑；对话框开着时这一拍还要重绘。
+                TICK.store(true, Ordering::Relaxed);
+                if FAST.load(Ordering::Relaxed) {
+                    NEED.store(true, Ordering::Relaxed);
+                }
             }
         }
-        WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+        WM_DISPLAYCHANGE => {
             // 分辨率/缩放变了要重排。背景是自己画的，换壁纸不用管。
             RELAYOUT.store(true, Ordering::Relaxed);
+        }
+        WM_SETTINGCHANGE => {
+            // 系统设置变化很多，只有深浅色主题跟我们有关。lParam 指向变更项名字
+            // （如 "ImmersiveColorSet"）。用 PCWSTR 只读地取，不拷贝不信任长度。
+            let changed = if lp.0 == 0 {
+                String::new()
+            } else {
+                unsafe { windows::core::PCWSTR(lp.0 as *const u16).to_string() }
+                    .unwrap_or_default()
+            };
+            if changed == "ImmersiveColorSet" {
+                THEME.store(true, Ordering::Relaxed);
+            } else {
+                // 其它设置里也有一部分是缩放/字体相关，保留原来重排行为
+                RELAYOUT.store(true, Ordering::Relaxed);
+            }
         }
         // 「显示桌面」(Win+D) 会隐藏/最小化顶层窗口 —— 全部挡掉，日历要像壁纸一样留着。
         // 托盘里主动隐藏时 win::allow_hide() 为真，那时放行。
